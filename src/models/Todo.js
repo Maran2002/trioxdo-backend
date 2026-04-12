@@ -23,7 +23,7 @@ const TodoSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ["pending", "completed"],
+    enum: ["pending", "completed", "not_completed"],
     default: "pending",
     index: true,
   },

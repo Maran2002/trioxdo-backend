@@ -29,6 +29,7 @@ const getAnalytics = async (req, res) => {
           total: { $sum: 1 },
           completed: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
           pending: { $sum: { $cond: [{ $eq: ["$status", "pending"] }, 1, 0] } },
+          not_completed: { $sum: { $cond: [{ $eq: ["$status", "not_completed"] }, 1, 0] } },
           overdue: {
             $sum: {
               $cond: [
@@ -69,7 +70,7 @@ const getAnalytics = async (req, res) => {
     ]);
 
     const tasks = taskStats || { total: 0, completed: 0, in_progress: 0, not_started: 0 };
-    const todos = todoStats || { total: 0, completed: 0, pending: 0, overdue: 0 };
+    const todos = todoStats || { total: 0, completed: 0, pending: 0, not_completed: 0, overdue: 0 };
 
     const taskCompletionPct = tasks.total > 0 ? Math.round((tasks.completed / tasks.total) * 100) : 0;
     const todoCompletionPct = todos.total > 0 ? Math.round((todos.completed / todos.total) * 100) : 0;
@@ -88,6 +89,7 @@ const getAnalytics = async (req, res) => {
           total: todos.total,
           completed: todos.completed,
           pending: todos.pending,
+          not_completed: todos.not_completed,
           overdue: todos.overdue,
           completionPercentage: todoCompletionPct,
         },

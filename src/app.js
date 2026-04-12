@@ -17,6 +17,18 @@ app.use(cors({ origin: "*" }));
 app.use(express.json({ limit: "10mb" })); // 10mb to allow base64 image payloads
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
+// Security Header Validation Middleware
+app.use((req, res, next) => {
+  // Exclude health check from validation if you want, but for now we validate all
+  if (req.path === "/api/health") return next();
+  
+  const clientKey = req.headers["x-trioxdo-app-key-touch-up"];
+  if (clientKey !== "unknown-anxiety-oppose") {
+    return res.status(403).json({ success: false, message: "Forbidden: Invalid App Key" });
+  }
+  next();
+});
+
 // Routes
 app.use("/api/users", require("./routes/userRoutes"));
 app.use("/api/tasks", require("./routes/taskRoutes"));

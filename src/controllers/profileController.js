@@ -97,4 +97,45 @@ const updatePassword = async (req, res) => {
   }
 };
 
-module.exports = { getProfile, updateProfile, updatePassword };
+const Feedback = require("../models/Feedback");
+
+const deleteProfile = async (req, res) => {
+  try {
+    const user = await User.findByIdAndUpdate(
+      req.user.id,
+      { isDeleted: true, updatedAt: Date.now() },
+      { new: true }
+    );
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
+    res.status(200).json({ success: true, message: "Account deleted successfully" });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Failed to delete account", error: error.message });
+  }
+};
+
+const submitFeedback = async (req, res) => {
+  const { rating, comment } = req.body;
+
+  if (!rating || rating < 1 || rating > 5) {
+    return res.status(400).json({ success: false, message: "Valid rating (1-5) is required" });
+  }
+
+  try {
+    const feedback = new Feedback({
+      userId: req.user.id,
+      rating,
+      comment,
+    });
+
+    await feedback.save();
+    res.status(201).json({ success: true, message: "Feedback submitted successfully", data: feedback });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Failed to submit feedback", error: error.message });
+  }
+};
+
+module.exports = { getProfile, updateProfile, updatePassword, deleteProfile, submitFeedback };

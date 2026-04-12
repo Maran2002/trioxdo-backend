@@ -19,12 +19,30 @@ const NotificationSchema = new mongoose.Schema({
   },
   type: {
     type: String,
-    enum: ["system", "admin"],
+    enum: ["system", "admin", "update"],
     default: "system",
   },
   is_read: {
     type: Boolean,
     default: false,
+  },
+  // For shared (admin/update) notifications: tracks per-user read status
+  // instead of mutating the shared is_read field.
+  readBy: [
+    {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+    },
+  ],
+  action_url: {
+    type: String,
+    trim: true,
+    default: null,
+  },
+  action_label: {
+    type: String,
+    trim: true,
+    default: null,
   },
   created_at: {
     type: Date,
