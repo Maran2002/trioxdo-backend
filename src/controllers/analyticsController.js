@@ -1,28 +1,56 @@
 const Task = require("../models/Task");
+const TaskDailyLog = require("../models/TaskDailyLog");
 const Todo = require("../models/Todo");
+const mongoose = require("mongoose");
 
 const getAnalytics = async (req, res) => {
   try {
     const userId = req.user.id;
+    const userObjectId = mongoose.Types.ObjectId.createFromHexString(userId);
     const now = new Date();
+    const today = now.toISOString().slice(0, 10);
 
-    // Tasks aggregation
-    const [taskStats] = await Task.aggregate([
-      { $match: { userId: { $eq: require("mongoose").Types.ObjectId.createFromHexString(userId) }, isDeleted: false } },
+    // ── 1. Total task count (all-time inventory) ──────────────────────────────
+    const totalTasks = await Task.countDocuments({ userId, isDeleted: false });
+
+    // ── 2. Today's daily log stats ────────────────────────────────────────────
+    const [todayStats] = await TaskDailyLog.aggregate([
+      {
+        $match: {
+          userId: userObjectId,
+          date: today,
+        },
+      },
       {
         $group: {
           _id: null,
-          total: { $sum: 1 },
           completed: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
           in_progress: { $sum: { $cond: [{ $eq: ["$status", "in_progress"] }, 1, 0] } },
           not_started: { $sum: { $cond: [{ $eq: ["$status", "not_started"] }, 1, 0] } },
+          not_completed: { $sum: { $cond: [{ $eq: ["$status", "not_completed"] }, 1, 0] } },
         },
       },
     ]);
 
-    // Todos aggregation
+    // Tasks with no log today are implicitly not_started
+    const loggedToday = todayStats
+      ? todayStats.completed + todayStats.in_progress + todayStats.not_started + todayStats.not_completed
+      : 0;
+    const unloggedCount = Math.max(0, totalTasks - loggedToday);
+
+    const taskStats = {
+      total: totalTasks,
+      completed: todayStats?.completed || 0,
+      in_progress: todayStats?.in_progress || 0,
+      not_started: (todayStats?.not_started || 0) + unloggedCount,
+      not_completed: todayStats?.not_completed || 0,
+    };
+    taskStats.completionPercentage =
+      taskStats.total > 0 ? Math.round((taskStats.completed / taskStats.total) * 100) : 0;
+
+    // ── 3. Todos aggregation (unchanged) ──────────────────────────────────────
     const [todoStats] = await Todo.aggregate([
-      { $match: { userId: { $eq: require("mongoose").Types.ObjectId.createFromHexString(userId) } } },
+      { $match: { userId: userObjectId } },
       {
         $group: {
           _id: null,
@@ -49,50 +77,38 @@ const getAnalytics = async (req, res) => {
       },
     ]);
 
-    // Weekly trend – tasks completed in last 7 days grouped by day
+    // ── 4. Weekly trend — from TaskDailyLog (last 7 days, all statuses) ────────
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    const weeklyTrend = await Task.aggregate([
+    const sevenDaysAgoString = sevenDaysAgo.toISOString().slice(0, 10);
+
+    // YYYY-MM-DD strings are lexicographically ordered — $gte/$lte works correctly
+    // Now that past-day logs are backfilled, we get accurate not_completed counts too.
+    const weeklyTrend = await TaskDailyLog.aggregate([
       {
         $match: {
-          userId: { $eq: require("mongoose").Types.ObjectId.createFromHexString(userId) },
-          status: "completed",
-          completed_at: { $gte: sevenDaysAgo },
-          isDeleted: false,
+          userId: userObjectId,
+          date: { $gte: sevenDaysAgoString, $lte: today },
         },
       },
       {
         $group: {
-          _id: { $dateToString: { format: "%Y-%m-%d", date: "$completed_at" } },
-          count: { $sum: 1 },
+          _id: "$date",
+          count: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
+          not_completed: { $sum: { $cond: [{ $eq: ["$status", "not_completed"] }, 1, 0] } },
         },
       },
       { $sort: { _id: 1 } },
     ]);
 
-    const tasks = taskStats || { total: 0, completed: 0, in_progress: 0, not_started: 0 };
     const todos = todoStats || { total: 0, completed: 0, pending: 0, not_completed: 0, overdue: 0 };
-
-    const taskCompletionPct = tasks.total > 0 ? Math.round((tasks.completed / tasks.total) * 100) : 0;
-    const todoCompletionPct = todos.total > 0 ? Math.round((todos.completed / todos.total) * 100) : 0;
+    todos.completionPercentage =
+      todos.total > 0 ? Math.round((todos.completed / todos.total) * 100) : 0;
 
     res.status(200).json({
       success: true,
       data: {
-        tasks: {
-          total: tasks.total,
-          completed: tasks.completed,
-          in_progress: tasks.in_progress,
-          not_started: tasks.not_started,
-          completionPercentage: taskCompletionPct,
-        },
-        todos: {
-          total: todos.total,
-          completed: todos.completed,
-          pending: todos.pending,
-          not_completed: todos.not_completed,
-          overdue: todos.overdue,
-          completionPercentage: todoCompletionPct,
-        },
+        tasks: taskStats,
+        todos,
         weeklyTrend,
       },
     });

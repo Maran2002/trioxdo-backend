@@ -1,14 +1,112 @@
 const Task = require("../models/Task");
+const TaskDailyLog = require("../models/TaskDailyLog");
 const mongoose = require("mongoose");
 
 const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
 
+// Returns today's date as "YYYY-MM-DD" in UTC
+const getTodayString = () => new Date().toISOString().slice(0, 10);
+
+// Returns an array of "YYYY-MM-DD" strings for every day in [startDate, endDate).
+// startDate and endDate are Date objects. endDate is exclusive (typically today).
+const getDatesInRange = (startDate, endDate) => {
+  const dates = [];
+  const cursor = new Date(startDate);
+  cursor.setUTCHours(0, 0, 0, 0);
+  const end = new Date(endDate);
+  end.setUTCHours(0, 0, 0, 0);
+  while (cursor < end) {
+    dates.push(cursor.toISOString().slice(0, 10));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return dates;
+};
+
+// Bulk-upsert logs for all tasks:
+// - today → default status "not_started" (if no log exists)
+// - past days since task creation → "not_completed" (if no log exists)
+// Uses $setOnInsert so existing logs are NEVER overwritten.
+const ensureTodayLogs = async (tasks, userId, today) => {
+  if (!tasks.length) return;
+
+  const todayDate = new Date(today + "T00:00:00.000Z");
+  const ops = [];
+
+  for (const task of tasks) {
+    // Today's log — default not_started
+    ops.push({
+      updateOne: {
+        filter: { taskId: task._id, date: today },
+        update: {
+          $setOnInsert: {
+            taskId: task._id,
+            userId,
+            date: today,
+            status: "not_started",
+            updatedAt: new Date(),
+          },
+        },
+        upsert: true,
+      },
+    });
+
+    // Backfill past days from task creation to yesterday as not_completed.
+    // Capped at 30 days back to avoid excessive writes for old tasks.
+    const thirtyDaysAgo = new Date(todayDate.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const backfillStart = task.createdAt > thirtyDaysAgo ? task.createdAt : thirtyDaysAgo;
+    const pastDates = getDatesInRange(backfillStart, todayDate);
+
+    for (const date of pastDates) {
+      ops.push({
+        updateOne: {
+          filter: { taskId: task._id, date },
+          update: {
+            $setOnInsert: {
+              taskId: task._id,
+              userId,
+              date,
+              status: "not_completed",
+              updatedAt: new Date(),
+            },
+          },
+          upsert: true,
+        },
+      });
+    }
+  }
+
+  // ordered:false — continue even if some upserts hit duplicate key errors
+  await TaskDailyLog.bulkWrite(ops, { ordered: false });
+};
+
 const getTasks = async (req, res) => {
   try {
-    const tasks = await Task.find({ userId: req.user.id, isDeleted: false })
-      .sort({ createdAt: -1 });
+    const today = getTodayString();
+    const userId = req.user.id;
 
-    res.status(200).json({ success: true, count: tasks.length, data: tasks });
+    const tasks = await Task.find({ userId, isDeleted: false }).sort({ createdAt: -1 });
+
+    // Lazily create today's logs for any task missing one
+    await ensureTodayLogs(tasks, userId, today);
+
+    // Fetch today's logs in a single query
+    const taskIds = tasks.map((t) => t._id);
+    const logs = await TaskDailyLog.find({ taskId: { $in: taskIds }, date: today }).lean();
+
+    // Build a map for O(1) lookup
+    const logMap = {};
+    for (const log of logs) {
+      logMap[log.taskId.toString()] = log;
+    }
+
+    // Enrich each task with todayLog
+    const enriched = tasks.map((task) => {
+      const plain = task.toObject();
+      plain.todayLog = logMap[task._id.toString()] || { date: today, status: "not_started" };
+      return plain;
+    });
+
+    res.status(200).json({ success: true, count: enriched.length, data: enriched });
   } catch (error) {
     res.status(500).json({ success: false, message: "Failed to fetch tasks", error: error.message });
   }
@@ -16,11 +114,28 @@ const getTasks = async (req, res) => {
 
 const getRecentTasks = async (req, res) => {
   try {
-    const tasks = await Task.find({ userId: req.user.id, isDeleted: false })
+    const today = getTodayString();
+    const userId = req.user.id;
+
+    const tasks = await Task.find({ userId, isDeleted: false })
       .sort({ createdAt: -1 })
       .limit(5);
 
-    res.status(200).json({ success: true, data: tasks });
+    await ensureTodayLogs(tasks, userId, today);
+
+    const taskIds = tasks.map((t) => t._id);
+    const logs = await TaskDailyLog.find({ taskId: { $in: taskIds }, date: today }).lean();
+
+    const logMap = {};
+    for (const log of logs) logMap[log.taskId.toString()] = log;
+
+    const enriched = tasks.map((task) => {
+      const plain = task.toObject();
+      plain.todayLog = logMap[task._id.toString()] || { date: today, status: "not_started" };
+      return plain;
+    });
+
+    res.status(200).json({ success: true, data: enriched });
   } catch (error) {
     res.status(500).json({ success: false, message: "Failed to fetch recent tasks", error: error.message });
   }
@@ -43,7 +158,20 @@ const createTask = async (req, res) => {
     });
 
     const savedTask = await task.save();
-    res.status(201).json({ success: true, message: "Task created successfully", data: savedTask });
+    const today = getTodayString();
+
+    // Create today's log immediately so the task appears in daily view
+    const dailyLog = await TaskDailyLog.create({
+      taskId: savedTask._id,
+      userId: req.user.id,
+      date: today,
+      status: "not_started",
+    });
+
+    const responseTask = savedTask.toObject();
+    responseTask.todayLog = dailyLog.toObject();
+
+    res.status(201).json({ success: true, message: "Task created successfully", data: responseTask });
   } catch (error) {
     res.status(400).json({ success: false, message: "Task creation failed", error: error.message });
   }
@@ -122,7 +250,8 @@ const updateTaskStatus = async (req, res) => {
     return res.status(400).json({ success: false, message: "Invalid task id" });
   }
 
-  const validStatuses = ["not_started", "in_progress", "completed"];
+  // not_completed is valid for daily logs (means user explicitly skipped for the day)
+  const validStatuses = ["not_started", "in_progress", "completed", "not_completed"];
   if (!status || !validStatuses.includes(status)) {
     return res.status(400).json({
       success: false,
@@ -141,34 +270,35 @@ const updateTaskStatus = async (req, res) => {
       return res.status(403).json({ success: false, message: "Not authorized to update this task" });
     }
 
-    const updates = {
-      status,
-      updatedAt: Date.now(),
-      completed_at: status === "completed" ? Date.now() : null,
-    };
+    const today = getTodayString();
 
-    const updatedTask = await Task.findByIdAndUpdate(id, updates, { new: true });
+    // 1. Upsert today's daily log with the new status
+    const dailyLog = await TaskDailyLog.findOneAndUpdate(
+      { taskId: id, date: today },
+      { $set: { status, updatedAt: new Date() } },
+      { upsert: true, new: true }
+    );
 
-    res.status(200).json({ success: true, message: "Task status updated", data: updatedTask });
+    // 2. Keep Task.status in sync for backward compatibility.
+    //    not_completed maps to not_started (Task schema doesn't have not_completed).
+    const taskStatusToWrite = status === "not_completed" ? "not_started" : status;
+    const updatedTask = await Task.findByIdAndUpdate(
+      id,
+      {
+        status: taskStatusToWrite,
+        updatedAt: Date.now(),
+        completed_at: status === "completed" ? Date.now() : null,
+      },
+      { new: true }
+    );
+
+    const responseTask = updatedTask.toObject();
+    responseTask.todayLog = dailyLog.toObject();
+
+    res.status(200).json({ success: true, message: "Task status updated", data: responseTask });
   } catch (error) {
     res.status(500).json({ success: false, message: "Status update failed", error: error.message });
   }
 };
 
-const resetDailyTasks = async (req, res) => {
-  try {
-    const result = await Task.updateMany(
-      { isDeleted: false, status: { $ne: "completed" } },
-      { status: "not_started", updatedAt: Date.now(), completed_at: null }
-    );
-
-    res.status(200).json({
-      success: true,
-      message: `Reset ${result.modifiedCount} tasks to not_started`,
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: "Reset failed", error: error.message });
-  }
-};
-
-module.exports = { getTasks, getRecentTasks, createTask, updateTask, deleteTask, updateTaskStatus, resetDailyTasks };
+module.exports = { getTasks, getRecentTasks, createTask, updateTask, deleteTask, updateTaskStatus };

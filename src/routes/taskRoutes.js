@@ -8,7 +8,6 @@ const {
   updateTask,
   deleteTask,
   updateTaskStatus,
-  resetDailyTasks,
 } = require("../controllers/taskController");
 
 // All task routes require authentication
@@ -20,6 +19,5 @@ router.post("/", createTask);
 router.put("/:id", updateTask);
 router.delete("/:id", deleteTask);
 router.patch("/:id/status", updateTaskStatus);
-router.post("/reset-daily", resetDailyTasks);
 
 module.exports = router;
