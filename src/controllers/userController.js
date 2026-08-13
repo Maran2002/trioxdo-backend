@@ -2,7 +2,10 @@ const User = require("../models/User");
 const mongoose = require("mongoose");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const nodemailer = require("nodemailer");
+const { sendResetPasswordEmail } = require("../services/emailService");
+const { OAuth2Client } = require("google-auth-library");
+
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
 
@@ -167,6 +170,7 @@ const deleteUser = async (req, res) => {
 };
 
 const loginUser = async (req, res) => {
+  
   const { email, password } = req.body;
 
   if (!email || !password) {
@@ -201,37 +205,50 @@ const loginUser = async (req, res) => {
   }
 };
 
-const supabaseLogin = async (req, res) => {
-  const token = req.body.token || req.body.accessToken;
+const googleLogin = async (req, res) => {
+  const { idToken, accessToken } = req.body;
 
-  if (!token) {
-    return res.status(400).json({ success: false, message: "Supabase token required" });
+  if (!idToken && !accessToken) {
+    return res.status(400).json({ success: false, message: "Google idToken or accessToken is required" });
   }
 
   try {
-    const response = await fetch(`${process.env.SUPABASE_URL}/auth/v1/user`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        apikey: process.env.SUPABASE_SERVICE_ROLE_KEY
-      }
-    });
+    let email, name, picture;
 
-    if (!response.ok) {
-      throw new Error(`Failed to verify Supabase token: ${response.statusText}`);
+    if (idToken) {
+      // Path 1: Verify id_token (standalone builds with androidClientId / iosClientId)
+      const ticket = await googleClient.verifyIdToken({
+        idToken,
+        audience: process.env.GOOGLE_CLIENT_ID,
+      });
+      const payload = ticket.getPayload();
+      email = payload.email;
+      name = payload.name || email.split("@")[0];
+      picture = payload.picture || "";
+    } else {
+      // Path 2: Verify access_token via Google's userinfo endpoint (Expo Go proxy)
+      const userInfoResponse = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!userInfoResponse.ok) {
+        throw new Error(`Google userinfo failed: ${userInfoResponse.statusText}`);
+      }
+      const payload = await userInfoResponse.json();
+      if (payload.error) {
+        throw new Error(`Invalid access token: ${payload.error_description || payload.error}`);
+      }
+      email = payload.email;
+      name = payload.name || email.split("@")[0];
+      picture = payload.picture || "";
     }
 
-    const payload = await response.json();
-    const email = payload.email;
-    const name = payload.user_metadata?.full_name || payload.user_metadata?.name || email.split("@")[0];
-    const picture = payload.user_metadata?.avatar_url || payload.user_metadata?.picture;
-
     if (!email) {
-      return res.status(400).json({ success: false, message: "No email returned from Supabase" });
+      return res.status(400).json({ success: false, message: "No email returned from Google" });
     }
 
     let user = await User.findOne({ email: email.toLowerCase(), isDeleted: false });
 
-    // If user doesn't exist → create one
+    // If user doesn't exist → auto-register
     if (!user) {
       // Generate a unique username
       let baseUserName = email.split("@")[0];
@@ -244,7 +261,7 @@ const supabaseLogin = async (req, res) => {
         counter++;
       }
 
-      // Generate a placeholder unique mobile number
+      // Generate a unique placeholder mobile number
       let mobileNumber = Math.floor(1000000000 + Math.random() * 9000000000);
       let mobileExists = await User.findOne({ mobileNumber });
       while (mobileExists) {
@@ -252,18 +269,19 @@ const supabaseLogin = async (req, res) => {
         mobileExists = await User.findOne({ mobileNumber });
       }
 
-      // Fetch and convert Google picture URL to base64
-      let userImage = picture || "";
+      // Fetch and convert Google profile picture URL to base64
+      let userImage = picture;
       if (picture) {
         try {
-          const response = await fetch(picture);
-          const arrayBuffer = await response.arrayBuffer();
+          const imgResponse = await fetch(picture);
+          const arrayBuffer = await imgResponse.arrayBuffer();
           const buffer = Buffer.from(arrayBuffer);
-          const base64 = buffer.toString('base64');
-          const contentType = response.headers.get('content-type') || 'image/jpeg';
+          const base64 = buffer.toString("base64");
+          const contentType = imgResponse.headers.get("content-type") || "image/jpeg";
           userImage = `data:${contentType};base64,${base64}`;
         } catch (err) {
-          // Fallback to URL if fetching fails
+          // Fallback: store the URL directly
+          userImage = picture;
         }
       }
 
@@ -282,6 +300,9 @@ const supabaseLogin = async (req, res) => {
       });
 
       await user.save();
+      console.log(`[Google Login] New user auto-registered: ${email}`);
+    } else {
+      console.log(`[Google Login] Existing user logged in: ${email}`);
     }
 
     const tokenJwt = generateToken(user);
@@ -290,15 +311,15 @@ const supabaseLogin = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      message: "Supabase login successful",
+      message: "Google login successful",
       token: tokenJwt,
       data: userData,
     });
   } catch (error) {
-    console.error("supabaseLogin Error:", error);
+    console.error("googleLogin Error:", error);
     res.status(500).json({
       success: false,
-      message: "Supabase login failed",
+      message: "Google login failed",
       error: error.message,
     });
   }
@@ -321,12 +342,13 @@ const checkUsername = async (req, res) => {
 
 const checkEmail = async (req, res) => {
   const { email } = req.query;
+  
   if (!email || !email.trim()) {
     return res.status(400).json({ success: false, message: "Email is required." });
   }
   try {
     const existing = await User.findOne({ email: email.trim().toLowerCase() });
-    res.status(200).json({ success: true, available: !existing });
+    res.status(200).json({ success: true, available: !existing });  
   } catch (error) {
     res.status(500).json({ success: false, message: "Check failed.", error: error.message });
   }
@@ -345,29 +367,17 @@ const forgotPassword = async (req, res) => {
     }
 
     const otp = Math.floor(100000 + Math.random() * 900000);
+    console.log(`[Forgot Password] Generated OTP for ${email}: ${otp}`);
     user.resetPasswordOtp = otp;
     user.resetPasswordExpires = Date.now() + 15 * 60 * 1000;
     await user.save();
 
-    const transporter = nodemailer.createTransport({
-      service: "Gmail",
-      auth: {
-        user: "elamaranvikki@gmail.com",
-        pass: "rhpx ppkp fuiq wtmg",
-      },
-    });
 
-    const mailOptions = {
-      from: "elamaranvikki@gmail.com",
-      to: email,
-      subject: `Password Reset OTP - trioXdo`,
-      text: `Your OTP for password reset is ${otp}. It is valid for 15 minutes. Please don't share it with anyone.`,
-    };
-
-    await transporter.sendMail(mailOptions);
+    await sendResetPasswordEmail(email, otp);
 
     res.status(200).json({ success: true, message: "OTP sent to your registered email." });
   } catch (error) {
+    console.error("Failed to send forgot password email:", error);
     res.status(500).json({ success: false, message: "Failed to send OTP.", error: error.message });
   }
 };
@@ -435,4 +445,4 @@ const resetPassword = async (req, res) => {
   }
 };
 
-module.exports = { getUsers, getUser, createUser, updateUser, deleteUser, loginUser, supabaseLogin, generateUserId, checkUsername, checkEmail, forgotPassword, verifyResetOtp, resetPassword };
+module.exports = { getUsers, getUser, createUser, updateUser, deleteUser, loginUser, googleLogin, generateUserId, checkUsername, checkEmail, forgotPassword, verifyResetOtp, resetPassword };

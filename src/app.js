@@ -1,7 +1,7 @@
 const express = require("express");
 const cors = require("cors");
 const connectDB = require("./config/database");
-const nodemailer = require("nodemailer");
+const { sendOtpEmail } = require("./services/emailService");
 const dotenv = require("dotenv");
 const path = require("path");
 const Otp = require("./models/Otp");
@@ -23,7 +23,9 @@ app.use((req, res, next) => {
   if (req.path === "/api/health") return next();
   
   const clientKey = req.headers["x-trioxdo-app-key-touch-up"];
-  if (clientKey !== "unknown-anxiety-oppose") {
+  const expectedAppKey = process.env.APP_KEY;
+
+  if (!expectedAppKey || clientKey !== expectedAppKey) {
     return res.status(403).json({ success: false, message: "Forbidden: Invalid App Key" });
   }
   next();
@@ -54,23 +56,8 @@ app.post("/send-otp-mail", async (req, res) => {
   // Generate a random 6-digit OTP
   const generatedOtp = Math.floor(100000 + Math.random() * 900000);
 
-  const transporter = nodemailer.createTransport({
-    service: "Gmail",
-    auth: {
-      user: "elamaranvikki@gmail.com",
-      pass: "rhpx ppkp fuiq wtmg",
-    },
-  });
-
-  const mailOptions = {
-    from: "elamaranvikki@gmail.com",
-    to: email,
-    subject: `Verification OTP - trioXdo`,
-    text: `Here is your OTP for verification at trioXdo App. OTP: ${generatedOtp}. Please don't share it with anyone.`,
-  };
-
   try {
-    await transporter.sendMail(mailOptions);
+    await sendOtpEmail(email, generatedOtp);
 
     const otp = new Otp({
       otp: generatedOtp,
@@ -80,7 +67,8 @@ app.post("/send-otp-mail", async (req, res) => {
     await otp.save();
     res.status(200).send({ success: true, message: "Email sent successfully!" });
   } catch (error) {
-    res.status(500).send({ success: false, message: "Failed to send email." });
+    console.error("Failed to send verification OTP email:", error);
+    res.status(500).send({ success: false, message: "Failed to send email.", error: error.message });
   }
 });
 

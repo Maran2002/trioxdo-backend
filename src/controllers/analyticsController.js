@@ -94,7 +94,8 @@ const getAnalytics = async (req, res) => {
         $group: {
           _id: "$date",
           count: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
-          not_completed: { $sum: { $cond: [{ $eq: ["$status", "not_completed"] }, 1, 0] } },
+          in_progress: { $sum: { $cond: [{ $eq: ["$status", "in_progress"] }, 1, 0] } },
+          not_started: { $sum: { $cond: [{ $eq: ["$status", "not_started"] }, 1, 0] } },
         },
       },
       { $sort: { _id: 1 } },
